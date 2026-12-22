@@ -225,7 +225,10 @@ public class HealthEndpointServiceTests
         await Task.Delay(50, cts.Token);
 
         using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };
-        await Assert.ThrowsAnyAsync<Exception>(() => http.GetAsync($"http://127.0.0.1:{port}/healthz", cts.Token));
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            http.GetAsync($"http://127.0.0.1:{port}/healthz", cts.Token));
+        var socketEx = Assert.IsType<SocketException>(ex.InnerException);
+        Assert.Equal(SocketError.ConnectionRefused, socketEx.SocketErrorCode);
 
         await service.StopAsync(CancellationToken.None);
     }

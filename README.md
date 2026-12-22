@@ -230,7 +230,7 @@ Configuration can be specified in `appsettings.json`, via standard hierarchical 
 
 ## 🧪 Testing & Verification
 
-- **xUnit Automated Tests (51/51 unit tests pass)**:
+- **xUnit Automated Tests (52/52 unit tests pass)**:
   ```bash
   dotnet test
   ```

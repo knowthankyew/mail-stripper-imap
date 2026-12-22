@@ -3,6 +3,7 @@ using MailKit;
 using MailKit.Net.Imap;
 using MailStripper.Imap.Models;
 using MailStripper.Imap.Services;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MimeKit;
@@ -74,15 +75,31 @@ public class ImapWatcherServiceTests
             QuarantineFolder = "@Safe-Unsubscribe/Quarantine"
         });
 
+        var healthTracker = Substitute.For<IImapHealthTracker>();
+
         var service = new ImapWatcherService(
             options,
             mailStripperClient,
             dispatcher,
             folderManager,
             clientFactory,
-            NullLogger<ImapWatcherService>.Instance);
+            NullLogger<ImapWatcherService>.Instance,
+            healthTracker: healthTracker);
 
         await service.ProcessSingleMessageAsync(folder, uid, CancellationToken.None);
+
+        // Positive sentinels: pre-quarantine pipeline executed
+        await folder.Received(1).FetchAsync(
+            Arg.Is<IList<UniqueId>>(u => u.SequenceEqual(new[] { uid })),
+            Arg.Is<IFetchRequest>(r => r.Items.HasFlag(MessageSummaryItems.Flags)),
+            Arg.Any<CancellationToken>());
+        await folder.Received(1).GetMessageAsync(uid, Arg.Any<CancellationToken>());
+        await mailStripperClient.Received(1).AnalyzeMessageStreamAsync(
+            Arg.Any<Stream>(),
+            $"msg-{uid}.eml",
+            Arg.Any<string?>(),
+            Arg.Any<CancellationToken>());
+        healthTracker.Received(1).ReportMessageProcessed();
 
         // Verify moved to quarantine with $SuspiciousTrap
         await folderManager.Received(1).MoveWithKeywordAsync(
@@ -179,15 +196,35 @@ public class ImapWatcherServiceTests
             AutoExecuteSterileUnsubscribe = false // Dry-run mode
         });
 
+        var auditGenerator = Substitute.For<IMimeAuditGenerator>();
+        auditGenerator.GenerateAuditMessage(Arg.Any<AuditContext>()).Returns(new MimeMessage());
+        var healthTracker = Substitute.For<IImapHealthTracker>();
+
         var service = new ImapWatcherService(
             options,
             mailStripperClient,
             dispatcher,
             folderManager,
             clientFactory,
-            NullLogger<ImapWatcherService>.Instance);
+            auditGenerator,
+            NullLogger<ImapWatcherService>.Instance,
+            healthTracker: healthTracker);
 
         await service.ProcessSingleMessageAsync(folder, uid, CancellationToken.None);
+
+        // Positive sentinels: ran through fetch, download, analysis, and audit/health reporting up to auto-execute guard
+        await folder.Received(1).FetchAsync(
+            Arg.Is<IList<UniqueId>>(u => u.SequenceEqual(new[] { uid })),
+            Arg.Is<IFetchRequest>(r => r.Items.HasFlag(MessageSummaryItems.Flags)),
+            Arg.Any<CancellationToken>());
+        await folder.Received(1).GetMessageAsync(uid, Arg.Any<CancellationToken>());
+        await mailStripperClient.Received(1).AnalyzeMessageStreamAsync(
+            Arg.Any<Stream>(),
+            $"msg-{uid}.eml",
+            Arg.Any<string?>(),
+            Arg.Any<CancellationToken>());
+        await folderManager.Received(1).ResolveFolderAsync(folder, options.Value.AuditFolder, Arg.Any<CancellationToken>());
+        healthTracker.Received(1).ReportMessageProcessed();
 
         // Verify no dispatch
         await dispatcher.DidNotReceive().DispatchAsync(
@@ -232,18 +269,34 @@ public class ImapWatcherServiceTests
             AutoExecuteSterileUnsubscribe = true
         });
 
+        var logger = new RecordingLogger<ImapWatcherService>();
+        var healthTracker = Substitute.For<IImapHealthTracker>();
+
         var service = new ImapWatcherService(
             options,
             mailStripperClient,
             dispatcher,
             folderManager,
             clientFactory,
-            NullLogger<ImapWatcherService>.Instance);
+            logger,
+            healthTracker: healthTracker);
 
         await service.ProcessSingleMessageAsync(folder, uid, CancellationToken.None);
 
-        // Verify dispatch was attempted
+        // Positive sentinels: ran through fetch, download, analysis, dispatch, and failure logging up to archive-move guard
+        await folder.Received(1).FetchAsync(
+            Arg.Is<IList<UniqueId>>(u => u.SequenceEqual(new[] { uid })),
+            Arg.Is<IFetchRequest>(r => r.Items.HasFlag(MessageSummaryItems.Flags)),
+            Arg.Any<CancellationToken>());
+        await folder.Received(1).GetMessageAsync(uid, Arg.Any<CancellationToken>());
+        await mailStripperClient.Received(1).AnalyzeMessageStreamAsync(
+            Arg.Any<Stream>(),
+            $"msg-{uid}.eml",
+            Arg.Any<string?>(),
+            Arg.Any<CancellationToken>());
         await dispatcher.Received(1).DispatchAsync("https://example.com/one-click", candidateReport, Arg.Any<CancellationToken>());
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("Sterile opt-out failed"));
+        healthTracker.Received(1).ReportMessageProcessed();
 
         // Verify NOT moved to archive on failure
         await folderManager.DidNotReceive().MoveWithKeywordAsync(
@@ -272,15 +325,27 @@ public class ImapWatcherServiceTests
             MaxMessageByteSize = 100 // strict cap for test
         });
 
+        var logger = new RecordingLogger<ImapWatcherService>();
+        var healthTracker = Substitute.For<IImapHealthTracker>();
+
         var service = new ImapWatcherService(
             options,
             mailStripperClient,
             dispatcher,
             folderManager,
             clientFactory,
-            NullLogger<ImapWatcherService>.Instance);
+            logger,
+            healthTracker: healthTracker);
 
         await service.ProcessSingleMessageAsync(folder, uid, CancellationToken.None);
+
+        // Positive sentinels: ran through fetch, download, and size-cap warning log before early return
+        await folder.Received(1).FetchAsync(
+            Arg.Is<IList<UniqueId>>(u => u.SequenceEqual(new[] { uid })),
+            Arg.Is<IFetchRequest>(r => r.Items.HasFlag(MessageSummaryItems.Flags)),
+            Arg.Any<CancellationToken>());
+        await folder.Received(1).GetMessageAsync(uid, Arg.Any<CancellationToken>());
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("exceeds size budget"));
 
         // Verify mailStripperClient was skipped due to size cap
         await mailStripperClient.DidNotReceive().AnalyzeMessageStreamAsync(
@@ -288,6 +353,17 @@ public class ImapWatcherServiceTests
             Arg.Any<string>(),
             Arg.Any<string?>(),
             Arg.Any<CancellationToken>());
+        await dispatcher.DidNotReceive().DispatchAsync(
+            Arg.Any<string>(),
+            Arg.Any<ForensicReportDto>(),
+            Arg.Any<CancellationToken>());
+        await folderManager.DidNotReceive().MoveWithKeywordAsync(
+            Arg.Any<IMailFolder>(),
+            Arg.Any<UniqueId>(),
+            Arg.Any<IMailFolder>(),
+            Arg.Any<string>(),
+            Arg.Any<CancellationToken>());
+        healthTracker.DidNotReceive().ReportMessageProcessed();
     }
 
     [Fact]
@@ -367,6 +443,9 @@ public class ImapWatcherServiceTests
         var folderManager = Substitute.For<IImapFolderManager>();
         var clientFactory = Substitute.For<IImapClientFactory>();
 
+        var logger = new RecordingLogger<ImapWatcherService>();
+        var healthTracker = Substitute.For<IImapHealthTracker>();
+
         var options = Options.Create(new ImapOptions { AutoExecuteSterileUnsubscribe = true });
         var service = new ImapWatcherService(
             options,
@@ -374,14 +453,25 @@ public class ImapWatcherServiceTests
             dispatcher,
             folderManager,
             clientFactory,
-            NullLogger<ImapWatcherService>.Instance);
+            logger,
+            healthTracker: healthTracker);
 
         await service.ProcessSingleMessageAsync(folder, uid, CancellationToken.None);
+
+        // Positive sentinels: flag check ran and logged skip reason
+        await folder.Received(1).FetchAsync(
+            Arg.Is<IList<UniqueId>>(u => u.SequenceEqual(new[] { uid })),
+            Arg.Is<IFetchRequest>(r => r.Items.HasFlag(MessageSummaryItems.Flags)),
+            Arg.Any<CancellationToken>());
+        Assert.Contains(logger.Entries, e =>
+            e.Level == LogLevel.Information &&
+            e.Message.Contains(ImapKeywords.SafeUnsubscribed) &&
+            e.Message.Contains("Skipping re-processing"));
 
         // Verify message was never downloaded
         await folder.DidNotReceive().GetMessageAsync(uid, Arg.Any<CancellationToken>());
 
-        // Verify analysis and dispatcher were skipped
+        // Verify analysis, dispatcher, move, and health counter were skipped
         await mailStripperClient.DidNotReceive().AnalyzeMessageStreamAsync(
             Arg.Any<Stream>(),
             Arg.Any<string>(),
@@ -391,6 +481,76 @@ public class ImapWatcherServiceTests
             Arg.Any<string>(),
             Arg.Any<ForensicReportDto>(),
             Arg.Any<CancellationToken>());
+        await folderManager.DidNotReceive().MoveWithKeywordAsync(
+            Arg.Any<IMailFolder>(),
+            Arg.Any<UniqueId>(),
+            Arg.Any<IMailFolder>(),
+            Arg.Any<string>(),
+            Arg.Any<CancellationToken>());
+        healthTracker.DidNotReceive().ReportMessageProcessed();
+    }
+
+    [Fact]
+    public async Task ProcessSingleMessageAsync_AlreadyTaggedSuspiciousTrap_SkipsAnalysisAndDispatch()
+    {
+        var uid = new UniqueId(1001);
+        var folder = Substitute.For<IMailFolder>();
+        var summary = Substitute.For<IMessageSummary>();
+        summary.Keywords.Returns(new System.Collections.Generic.HashSet<string> { ImapKeywords.SuspiciousTrap });
+
+        folder.FetchAsync(
+            Arg.Any<System.Collections.Generic.IList<UniqueId>>(),
+            Arg.Any<IFetchRequest>(),
+            Arg.Any<CancellationToken>())
+            .Returns(new System.Collections.Generic.List<IMessageSummary> { summary });
+
+        var mailStripperClient = Substitute.For<IMailStripperClient>();
+        var dispatcher = Substitute.For<ISterileUnsubscribeDispatcher>();
+        var folderManager = Substitute.For<IImapFolderManager>();
+        var clientFactory = Substitute.For<IImapClientFactory>();
+        var logger = new RecordingLogger<ImapWatcherService>();
+        var healthTracker = Substitute.For<IImapHealthTracker>();
+
+        var options = Options.Create(new ImapOptions { AutoExecuteSterileUnsubscribe = true });
+        var service = new ImapWatcherService(
+            options,
+            mailStripperClient,
+            dispatcher,
+            folderManager,
+            clientFactory,
+            logger,
+            healthTracker: healthTracker);
+
+        await service.ProcessSingleMessageAsync(folder, uid, CancellationToken.None);
+
+        // Positive sentinels: FetchAsync ran and logged $SuspiciousTrap skip
+        await folder.Received(1).FetchAsync(
+            Arg.Is<IList<UniqueId>>(u => u.SequenceEqual(new[] { uid })),
+            Arg.Is<IFetchRequest>(r => r.Items.HasFlag(MessageSummaryItems.Flags)),
+            Arg.Any<CancellationToken>());
+        Assert.Contains(logger.Entries, e =>
+            e.Level == LogLevel.Information &&
+            e.Message.Contains(ImapKeywords.SuspiciousTrap) &&
+            e.Message.Contains("Skipping re-processing"));
+
+        // Verify message was never downloaded, analyzed, dispatched, or moved
+        await folder.DidNotReceive().GetMessageAsync(Arg.Any<UniqueId>(), Arg.Any<CancellationToken>());
+        await mailStripperClient.DidNotReceive().AnalyzeMessageStreamAsync(
+            Arg.Any<Stream>(),
+            Arg.Any<string>(),
+            Arg.Any<string?>(),
+            Arg.Any<CancellationToken>());
+        await dispatcher.DidNotReceive().DispatchAsync(
+            Arg.Any<string>(),
+            Arg.Any<ForensicReportDto>(),
+            Arg.Any<CancellationToken>());
+        await folderManager.DidNotReceive().MoveWithKeywordAsync(
+            Arg.Any<IMailFolder>(),
+            Arg.Any<UniqueId>(),
+            Arg.Any<IMailFolder>(),
+            Arg.Any<string>(),
+            Arg.Any<CancellationToken>());
+        healthTracker.DidNotReceive().ReportMessageProcessed();
     }
 
     [Fact]
@@ -494,6 +654,20 @@ public class ImapWatcherServiceTests
         await service.ProcessSingleMessageAsync(folder, uid, CancellationToken.None);
 
         healthTracker.Received(1).ReportMessageProcessed();
+    }
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            Entries.Add((logLevel, formatter(state, exception)));
+        }
     }
 
     private class TestableImapWatcherService : ImapWatcherService
