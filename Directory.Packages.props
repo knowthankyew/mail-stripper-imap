@@ -4,8 +4,8 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Core Dependencies -->
-    <PackageVersion Include="MailKit" Version="5.1.1" />
-    <PackageVersion Include="MimeKit" Version="5.1.1" />
+    <PackageVersion Include="MailKit" Version="5.2.0" />
+    <PackageVersion Include="MimeKit" Version="5.2.0" />
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.Http" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.Options.DataAnnotations" Version="11.0.1" />
